@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Document Scanner &amp; Approval UI</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span>📄 Doc Scanner &amp; Filer</span>
+        <span id="ocrPill" class="pill">OCR: checking…</span>
+      </div>
+
+      <div class="scan-controls">
+        <select id="scannerSelect" title="Select WIA Scanner"></select>
+        <select id="dpiSelect" title="Scan DPI">
+          <option value="150">150 DPI (tiny)</option>
+          <option value="200" selected>200 DPI (balanced)</option>
+          <option value="300">300 DPI (sharp)</option>
+        </select>
+        <label class="chk"><input type="checkbox" id="colorChk" checked /> Color</label>
+        <label class="chk"><input type="checkbox" id="blankChk" checked /> Drop blanks</label>
+
+        <button class="primary" id="btnScanDuplex" onclick="triggerScan('adf_duplex')">Scan ADF Duplex</button>
+        <button id="btnScanSimplex" onclick="triggerScan('adf_simplex')">ADF Simplex</button>
+        <button id="btnScanFlatbed" onclick="triggerScan('flatbed')">Flatbed</button>
+
+        <input type="file" id="importInput" multiple accept=".pdf,.jpg,.jpeg,.png,.tif,.tiff,.bmp" style="display:none" />
+        <button onclick="document.getElementById('importInput').click()">Import Files</button>
+        <button onclick="refreshAll()" title="Reload proposals.json after Antigravity reviews inbox">↻ Refresh</button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <!-- Left Sidebar -->
+      <aside class="sidebar">
+        <div class="sidebar-tabs">
+          <button id="tabQueue" class="active" onclick="switchTab('queue')">Review Queue (<span id="queueCount">0</span>)</button>
+          <button id="tabHistory" onclick="switchTab('history')">Filed (<span id="historyCount">0</span>)</button>
+        </div>
+        <div id="queueList" class="queue-list"></div>
+        <div id="historyList" class="queue-list" style="display:none"></div>
+      </aside>
+
+      <!-- Center Viewer -->
+      <section class="viewer">
+        <div class="viewer-toolbar">
+          <div id="pageInfo" style="color:var(--muted);font-size:12px;">No document selected</div>
+          <div style="display:flex;gap:6px;">
+            <button id="btnRotL" onclick="rotateCurrent(-90)" disabled title="Rotate Left (L)">⟲ Rotate L</button>
+            <button id="btnRotR" onclick="rotateCurrent(90)" disabled title="Rotate Right (R)">⟳ Rotate R</button>
+            <button id="btnSplit" onclick="splitCurrent()" disabled title="Split into a new document starting at this page">✂️ Split Here</button>
+            <button id="btnDelPage" class="danger" onclick="deleteCurrentPage()" disabled title="Delete this page">🗑️ Delete Page</button>
+          </div>
+        </div>
+        <div id="viewerStage" class="viewer-stage">
+          <div class="empty-state">
+            <h2>Inbox is clear!</h2>
+            <p>Load a stack into your <strong>Epson XP-7100</strong> and click <strong>Scan ADF Duplex</strong>, or drop existing files with <strong>Import Files</strong>.</p>
+            <p style="font-size:12px;">Once scanned, tell Antigravity <code>review inbox</code> and hit <strong>↻ Refresh</strong> for smart grouping, naming, and Shred/Keep verdicts.</p>
+          </div>
+        </div>
+        <div id="thumbsBar" class="thumbs-bar"></div>
+      </section>
+
+      <!-- Right Inspector -->
+      <aside class="inspector" id="inspector">
+        <div class="empty-state" style="padding:12px;">
+          <p>Select a document from the queue to review, edit, and file to OneDrive.</p>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <datalist id="folderList"></datalist>
+  <div id="toast" class="toast"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
