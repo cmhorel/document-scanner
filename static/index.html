@@ -27,6 +27,7 @@
         <button class="primary" id="btnScanDuplex" onclick="triggerScan('adf_duplex')">Scan ADF Duplex</button>
         <button id="btnScanSimplex" onclick="triggerScan('adf_simplex')">ADF Simplex</button>
         <button id="btnScanFlatbed" onclick="triggerScan('flatbed')">Flatbed</button>
+        <button id="btnScanCombo" onclick="triggerScan('adf_duplex_flatbed')" title="Scan ADF Duplex first, then immediately scan the Flatbed (auto-cropped) into the same batch">ADF + Flatbed</button>
 
         <input type="file" id="importInput" multiple accept=".pdf,.jpg,.jpeg,.png,.tif,.tiff,.bmp" style="display:none" />
         <button onclick="document.getElementById('importInput').click()">Import Files</button>
@@ -50,6 +51,7 @@
         <div class="viewer-toolbar">
           <div id="pageInfo" style="color:var(--muted);font-size:12px;">No document selected</div>
           <div style="display:flex;gap:6px;">
+            <button id="btnAutoCrop" onclick="autoCropCurrent()" disabled title="Auto-straighten, orient upright, and crop receipt/document">✨ Auto-Crop</button>
             <button id="btnRotL" onclick="rotateCurrent(-90)" disabled title="Rotate Left (L)">⟲ Rotate L</button>
             <button id="btnRotR" onclick="rotateCurrent(90)" disabled title="Rotate Right (R)">⟳ Rotate R</button>
             <button id="btnSplit" onclick="splitCurrent()" disabled title="Split into a new document starting at this page">✂️ Split Here</button>

@@ -4,6 +4,7 @@ let historyItems = [];
 let selectedId = null;
 let selectedPageIdx = 0;
 let activeTab = "queue";
+let imgCacheBust = Date.now();
 
 function showToast(msg, type = "") {
   const el = document.getElementById("toast");
@@ -160,6 +161,7 @@ function renderCurrent() {
   const pageInfo = document.getElementById("pageInfo");
 
   const hasProp = Boolean(prop && prop.pages && prop.pages.length);
+  document.getElementById("btnAutoCrop").disabled = !hasProp;
   document.getElementById("btnRotL").disabled = !hasProp;
   document.getElementById("btnRotR").disabled = !hasProp;
   document.getElementById("btnDelPage").disabled = !hasProp;
@@ -180,14 +182,14 @@ function renderCurrent() {
 
   if (selectedPageIdx >= prop.pages.length) selectedPageIdx = prop.pages.length - 1;
   const page = prop.pages[selectedPageIdx];
-  const imgUrl = `/api/image/${encodeURIComponent(page.batch_id)}/${encodeURIComponent(page.filename)}`;
+  const imgUrl = `/api/image/${encodeURIComponent(page.batch_id)}/${encodeURIComponent(page.filename)}?v=${imgCacheBust}`;
   const rot = page.rotation || 0;
 
   pageInfo.textContent = `Page ${selectedPageIdx + 1} of ${prop.pages.length}  •  Physical #${page.physical_page}  (${page.batch_id})`;
   stage.innerHTML = `<img src="${imgUrl}" style="transform:rotate(${rot}deg)" alt="Page preview" />`;
 
   thumbs.innerHTML = prop.pages.map((p, i) => {
-    const u = `/api/image/${encodeURIComponent(p.batch_id)}/${encodeURIComponent(p.filename)}`;
+    const u = `/api/image/${encodeURIComponent(p.batch_id)}/${encodeURIComponent(p.filename)}?v=${imgCacheBust}`;
     return `
       <div class="thumb ${i === selectedPageIdx ? "active" : ""}" onclick="selectPage(${i})">
         <img src="${u}" style="transform:rotate(${p.rotation || 0}deg)" />
@@ -216,7 +218,7 @@ function renderCurrent() {
 
     <div class="field">
       <label>Filename (.pdf)</label>
-      <input type="text" id="fldFilename" value="${escapeAttr(prop.filename || "")}" placeholder="YYYY-MM-DD_Vendor_Description.pdf" oninput="updatePathPreview()" />
+      <textarea id="fldFilename" rows="2" placeholder="YYYY-MM-DD_Vendor_Description.pdf" oninput="updatePathPreview()">${escapeHtml(prop.filename || "")}</textarea>
     </div>
 
     <div class="field">
@@ -251,14 +253,39 @@ function updatePathPreview() {
   const el = document.getElementById("pathPreview");
   if (!el) return;
   const folder = (document.getElementById("fldFolder")?.value || "").trim().replace(/\//g, "\\");
-  let fname = (document.getElementById("fldFilename")?.value || "Scanned_Document.pdf").trim();
+  let fname = (document.getElementById("fldFilename")?.value || "Scanned_Document.pdf").trim().replace(/\r?\n/g, "");
   if (fname && !fname.toLowerCase().endsWith(".pdf")) fname += ".pdf";
   const base = appStatus.onedrive_root || "OneDrive\\Scanned Docs";
-  el.textContent = folder ? `${base}\\${folder}\\${fname}` : `${base}\\${fname}`;
+  el.innerHTML = folder
+    ? `<span>${escapeHtml(base)}\\</span><span class="p-folder">${escapeHtml(folder)}\\</span><br/><span class="p-file">${escapeHtml(fname)}</span>`
+    : `<span>${escapeHtml(base)}\\</span><br/><span class="p-file">${escapeHtml(fname)}</span>`;
+}
+
+async function autoCropCurrent() {
+  const prop = getCurrent();
+  if (!prop) return;
+  const btn = document.getElementById("btnAutoCrop");
+  btn.disabled = true;
+  showToast("Auto-straightening & cropping…");
+  try {
+    const res = await api(`/api/proposals/${prop.id}/auto-crop`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ page_index: selectedPageIdx }),
+    });
+    imgCacheBust = Date.now();
+    const r = res.result || {};
+    showToast(r.modified ? `Straightened (${r.deskew_deg}°, flip ${r.orient_flip_deg}°) & cropped!` : (r.reason || "No change needed"), "ok");
+    await refreshAll();
+  } catch (e) {
+    showToast(e.message, "err");
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 async function triggerScan(mode) {
-  const btns = ["btnScanDuplex", "btnScanSimplex", "btnScanFlatbed"].map(id => document.getElementById(id));
+  const btns = ["btnScanDuplex", "btnScanSimplex", "btnScanFlatbed", "btnScanCombo"].map(id => document.getElementById(id));
   btns.forEach(b => b.disabled = true);
   showToast(`Scanning (${mode})… please wait`, "");
   try {
@@ -361,7 +388,7 @@ async function approveCurrent() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         folder: document.getElementById("fldFolder").value,
-        filename: document.getElementById("fldFilename").value,
+        filename: document.getElementById("fldFilename").value.replace(/\r?\n/g, "").trim(),
         disposition: document.getElementById("fldDisp").value,
         enable_ocr: document.getElementById("fldOcr").checked,
       }),

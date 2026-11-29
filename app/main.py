@@ -148,6 +148,24 @@ def api_rotate(proposal_id: str, req: RotateRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
 
+@app.post("/api/proposals/{proposal_id}/auto-crop")
+def api_auto_crop(proposal_id: str, req: RotateRequest) -> dict[str, Any]:
+    try:
+        from .image_ops import auto_straighten_and_crop
+
+        _, _, prop = get_proposal(proposal_id)
+        p = prop["pages"][req.page_index]
+        img_path = INBOX_DIR / p["batch_id"] / p["filename"]
+        res = auto_straighten_and_crop(img_path, force=True)
+        # Reset any manual rotation since auto-crop orients upright
+        if res.get("modified"):
+            p["rotation"] = 0
+            update_proposal(proposal_id, {})
+        return {"result": res, "proposal": prop}
+    except (KeyError, IndexError) as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
 @app.delete("/api/proposals/{proposal_id}/pages/{page_index}")
 def api_delete_page(proposal_id: str, page_index: int) -> dict[str, Any]:
     try:

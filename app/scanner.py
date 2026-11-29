@@ -24,16 +24,24 @@ WIA_FORMAT_BMP = "{B96B3CAB-0728-11D3-9D7B-0000F81EF32E}"
 WIA_FORMAT_JPEG = "{B96B3CAE-0728-11D3-9D7B-0000F81EF32E}"
 WIA_FORMAT_PNG = "{B96B3CAF-0728-11D3-9D7B-0000F81EF32E}"
 
+WIA_DPS_DOCUMENT_HANDLING_STATUS = 3087
 WIA_DPS_DOCUMENT_HANDLING_SELECT = 3088
 WIA_DPS_PAGES = 3096
+WIA_IPA_DATATYPE = 4103
 WIA_IPS_CUR_INTENT = 6146
 WIA_IPS_XRES = 6147
 WIA_IPS_YRES = 6148
+WIA_IPS_XPOS = 6149
+WIA_IPS_YPOS = 6150
+WIA_IPS_XEXTENT = 6151
+WIA_IPS_YEXTENT = 6152
 
 FEEDER = 1
 FLATBED = 2
 DUPLEX = 4
 
+DATATYPE_GRAYSCALE = 2
+DATATYPE_COLOR = 3
 INTENT_COLOR = 1
 INTENT_GRAYSCALE = 2
 
@@ -64,16 +72,46 @@ def is_blank_page(img: Image.Image) -> tuple[bool, dict[str, float]]:
     return blank, {"stddev": round(stddev, 2), "dark_ratio": round(dark_ratio, 5)}
 
 
-def _set_prop(prop_collection: Any, prop_id: int, value: Any) -> bool:
-    """Safely set a WIA property by ID if present."""
+def _get_prop(prop_collection: Any, prop_id: int) -> Any | None:
     try:
         for p in prop_collection:
             if p.PropertyID == prop_id:
-                p.Value = value
-                return True
+                return p
     except Exception:
         pass
-    return False
+    return None
+
+
+def _set_prop(prop_collection: Any, prop_id: int, value: Any) -> bool:
+    """Safely set a WIA property by ID if present."""
+    p = _get_prop(prop_collection, prop_id)
+    if p is None:
+        return False
+    try:
+        p.Value = value
+        return True
+    except Exception:
+        return False
+
+
+def _choose_supported_dpi(item: Any, requested_dpi: int) -> int:
+    """Snap requested DPI to the closest value supported by the WIA driver."""
+    p = _get_prop(item.Properties, WIA_IPS_XRES)
+    if p is None:
+        return requested_dpi
+    try:
+        if p.SubType == 2:  # List of discrete values (e.g. Epson XP-7100: [100, 300])
+            vals = sorted(int(v) for v in p.SubTypeValues)
+            if requested_dpi in vals:
+                return requested_dpi
+            # Prefer >= requested_dpi if available (so 200 -> 300 for sharp OCR)
+            higher = [v for v in vals if v >= requested_dpi]
+            return higher[0] if higher else vals[-1]
+        if p.SubType == 1:  # Range
+            return max(int(p.SubTypeMin), min(int(p.SubTypeMax), requested_dpi))
+    except Exception:
+        pass
+    return requested_dpi
 
 
 def list_scanners() -> list[dict[str, Any]]:
@@ -88,29 +126,26 @@ def list_scanners() -> list[dict[str, Any]]:
         for info in dm.DeviceInfos:
             if info.Type != 1:  # 1 = ScannerDeviceType
                 continue
+            dev_id = str(info.DeviceID)
+            # Skip Windows' generic SWD\Escl* wrappers when native WIA drivers exist
+            if dev_id.lower().startswith("swd\\escl"):
+                continue
             name = ""
             try:
                 name = str(info.Properties("Name").Value)
             except Exception:
-                name = str(info.DeviceID)
-            is_usb = "usb" in str(info.DeviceID).lower() or "esclusb" in str(info.DeviceID).lower()
+                name = dev_id
             is_default = DEFAULT_SCANNER_HINT.lower() in name.lower()
             scanners.append(
                 {
-                    "id": str(info.DeviceID),
+                    "id": dev_id,
                     "name": name,
-                    "transport": "USB" if is_usb else "WIA/Network",
-                    "default": is_default and is_usb,
+                    "transport": "Epson WIA",
+                    "default": is_default,
                 }
             )
-        # Ensure at least one default if hint matched non-USB
         if scanners and not any(s["default"] for s in scanners):
-            for s in scanners:
-                if DEFAULT_SCANNER_HINT.lower() in s["name"].lower():
-                    s["default"] = True
-                    break
-            else:
-                scanners[0]["default"] = True
+            scanners[0]["default"] = True
         return scanners
     finally:
         pythoncom.CoUninitialize()
@@ -171,20 +206,39 @@ def scan_batch(
         scanner_name = str(target_info.Properties("Name").Value)
 
         # Configure document handling on device root
-        if mode == "adf_duplex":
-            _set_prop(device.Properties, WIA_DPS_DOCUMENT_HANDLING_SELECT, FEEDER | DUPLEX)
-            _set_prop(device.Properties, WIA_DPS_PAGES, 0)  # 0 = all pages in feeder
-        elif mode == "adf_simplex":
-            _set_prop(device.Properties, WIA_DPS_DOCUMENT_HANDLING_SELECT, FEEDER)
-            _set_prop(device.Properties, WIA_DPS_PAGES, 0)
-        else:
-            _set_prop(device.Properties, WIA_DPS_DOCUMENT_HANDLING_SELECT, FLATBED)
-            _set_prop(device.Properties, WIA_DPS_PAGES, 1)
+        # Note: Epson WIA 1.0 drivers require Pages=1 per Transfer() call in a loop
+        include_flatbed_after = mode in ("adf_duplex_flatbed", "adf_simplex_flatbed")
+        adf_mode = mode in ("adf_duplex", "adf_simplex", "adf_duplex_flatbed", "adf_simplex_flatbed")
+        use_duplex = mode in ("adf_duplex", "adf_duplex_flatbed")
 
-        item = _select_scan_item(device, mode)
-        _set_prop(item.Properties, WIA_IPS_CUR_INTENT, INTENT_COLOR if color else INTENT_GRAYSCALE)
-        _set_prop(item.Properties, WIA_IPS_XRES, int(dpi))
-        _set_prop(item.Properties, WIA_IPS_YRES, int(dpi))
+        def _configure_source(target_mode: str) -> Any:
+            if target_mode == "adf_duplex":
+                _set_prop(device.Properties, WIA_DPS_DOCUMENT_HANDLING_SELECT, FEEDER | DUPLEX)
+                _set_prop(device.Properties, WIA_DPS_PAGES, 1)
+            elif target_mode == "adf_simplex":
+                _set_prop(device.Properties, WIA_DPS_DOCUMENT_HANDLING_SELECT, FEEDER)
+                _set_prop(device.Properties, WIA_DPS_PAGES, 1)
+            else:
+                _set_prop(device.Properties, WIA_DPS_DOCUMENT_HANDLING_SELECT, FLATBED)
+                _set_prop(device.Properties, WIA_DPS_PAGES, 1)
+
+            it = _select_scan_item(device, target_mode)
+            actual = _choose_supported_dpi(it, int(dpi))
+
+            if not _set_prop(it.Properties, WIA_IPA_DATATYPE, DATATYPE_COLOR if color else DATATYPE_GRAYSCALE):
+                _set_prop(it.Properties, WIA_IPS_CUR_INTENT, INTENT_COLOR if color else INTENT_GRAYSCALE)
+
+            _set_prop(it.Properties, WIA_IPS_XRES, actual)
+            _set_prop(it.Properties, WIA_IPS_YRES, actual)
+            _set_prop(it.Properties, WIA_IPS_XPOS, 0)
+            _set_prop(it.Properties, WIA_IPS_YPOS, 0)
+            px = _get_prop(it.Properties, WIA_IPS_XEXTENT)
+            py = _get_prop(it.Properties, WIA_IPS_YEXTENT)
+            if px is not None and px.SubType == 1:
+                _set_prop(it.Properties, WIA_IPS_XEXTENT, int(px.SubTypeMax))
+            if py is not None and py.SubType == 1:
+                _set_prop(it.Properties, WIA_IPS_YEXTENT, int(py.SubTypeMax))
+            return it, actual
 
         batch_id = f"batch_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
         batch_dir = INBOX_DIR / batch_id
@@ -193,52 +247,88 @@ def scan_batch(
         pages_saved: list[dict[str, Any]] = []
         blanks_dropped: list[dict[str, Any]] = []
         physical_idx = 0
-        max_pages = 1 if mode == "flatbed" else 200
+        actual_dpi = int(dpi)
 
-        while physical_idx < max_pages:
-            try:
-                wia_img = item.Transfer(WIA_FORMAT_BMP)
-            except pywintypes.com_error as e:
-                hr = e.hresult
-                excep_code = e.excepinfo[5] if e.excepinfo and len(e.excepinfo) > 5 else None
-                if physical_idx > 0 and (hr in WIA_PAPER_EMPTY_CODES or excep_code in WIA_PAPER_EMPTY_CODES):
-                    break
-                if physical_idx > 0:
-                    # Many Epson WIA drivers raise a generic COM error when ADF empties
-                    break
-                if excep_code == -2145320957 or hr == -2145320957:
+        def _capture_from(target_mode: str, allow_empty: bool = False) -> None:
+            nonlocal physical_idx, actual_dpi
+            it, actual_dpi = _configure_source(target_mode)
+            max_pages = 1 if target_mode == "flatbed" else 200
+            scanned_here = 0
+
+            while scanned_here < max_pages:
+                if scanned_here > 0 and target_mode.startswith("adf"):
+                    status_prop = _get_prop(device.Properties, WIA_DPS_DOCUMENT_HANDLING_STATUS)
+                    if status_prop is not None:
+                        try:
+                            if not (int(status_prop.Value) & FEEDER):
+                                break
+                        except Exception:
+                            pass
+
+                try:
+                    wia_img = it.Transfer(WIA_FORMAT_BMP)
+                except pywintypes.com_error as e:
+                    hr = e.hresult
+                    excep_code = e.excepinfo[5] if e.excepinfo and len(e.excepinfo) > 5 else None
+                    if scanned_here > 0 and (hr in WIA_PAPER_EMPTY_CODES or excep_code in WIA_PAPER_EMPTY_CODES):
+                        break
+                    if scanned_here > 0:
+                        break
+                    if excep_code == -2145320957 or hr == -2145320957:
+                        if allow_empty:
+                            break
+                        if not pages_saved:
+                            batch_dir.rmdir()
+                        raise RuntimeError("No paper detected in the Automatic Document Feeder (ADF).") from e
+                    if allow_empty:
+                        break
                     if not pages_saved:
                         batch_dir.rmdir()
-                    raise RuntimeError("No paper detected in the Automatic Document Feeder (ADF).") from e
-                if not pages_saved:
-                    batch_dir.rmdir()
-                raise RuntimeError(f"Scanner error: {e}") from e
+                    raise RuntimeError(f"Scanner error: {e}") from e
 
-            physical_idx += 1
-            raw_bytes = bytes(wia_img.FileData.BinaryData)
-            pil_img = Image.open(io.BytesIO(raw_bytes))
-            pil_img = ImageOps.exif_transpose(pil_img)
-            if pil_img.mode not in ("RGB", "L"):
-                pil_img = pil_img.convert("RGB")
+                scanned_here += 1
+                physical_idx += 1
+                raw_bytes = bytes(wia_img.FileData.BinaryData)
+                pil_img = Image.open(io.BytesIO(raw_bytes))
+                pil_img = ImageOps.exif_transpose(pil_img)
+                if pil_img.mode not in ("RGB", "L"):
+                    pil_img = pil_img.convert("RGB")
 
-            blank, stats = is_blank_page(pil_img)
-            if drop_blanks and blank:
-                blanks_dropped.append({"physical_page": physical_idx, **stats})
-                continue
+                blank, stats = is_blank_page(pil_img)
+                if drop_blanks and blank:
+                    blanks_dropped.append({"physical_page": physical_idx, **stats})
+                    continue
 
-            filename = f"p{physical_idx:03d}.jpg"
-            out_path = batch_dir / filename
-            pil_img.save(out_path, format="JPEG", quality=max(DEFAULT_JPEG_QUALITY, 82), optimize=True)
-            pages_saved.append(
-                {
-                    "filename": filename,
-                    "physical_page": physical_idx,
-                    "width": pil_img.width,
-                    "height": pil_img.height,
-                    "size_bytes": out_path.stat().st_size,
-                    "rotation": 0,
-                }
-            )
+                filename = f"p{physical_idx:03d}.jpg"
+                out_path = batch_dir / filename
+                pil_img.save(out_path, format="JPEG", quality=max(DEFAULT_JPEG_QUALITY, 82), optimize=True)
+
+                if target_mode == "flatbed":
+                    try:
+                        from .image_ops import auto_straighten_and_crop
+
+                        auto_straighten_and_crop(out_path, force=False)
+                        with Image.open(out_path) as fixed:
+                            pil_img = fixed.copy()
+                    except Exception:
+                        pass
+
+                pages_saved.append(
+                    {
+                        "filename": filename,
+                        "physical_page": physical_idx,
+                        "source": target_mode,
+                        "width": pil_img.width,
+                        "height": pil_img.height,
+                        "size_bytes": out_path.stat().st_size,
+                        "rotation": 0,
+                    }
+                )
+
+        if adf_mode:
+            _capture_from("adf_duplex" if use_duplex else "adf_simplex", allow_empty=include_flatbed_after)
+        if not adf_mode or include_flatbed_after:
+            _capture_from("flatbed", allow_empty=False)
 
         if not pages_saved:
             try:
