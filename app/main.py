@@ -12,7 +12,7 @@ from pydantic import BaseModel
 
 from .config import DEFAULT_DPI, INBOX_DIR, STATIC_DIR, find_tesseract, load_taxonomy
 from .pdf_builder import file_proposal, load_archive_log, undo_filing
-from .scanner import import_files_to_batch, list_scanners, scan_batch
+from .scanner import import_files_to_batch, list_scanners, scan_batch_isolated
 from .store import (
     delete_page,
     discard_proposal,
@@ -97,7 +97,7 @@ def api_scanners() -> dict[str, Any]:
 @app.post("/api/scan")
 def api_scan(req: ScanRequest) -> dict[str, Any]:
     try:
-        meta = scan_batch(
+        meta = scan_batch_isolated(
             device_id=req.device_id,
             mode=req.mode,
             dpi=req.dpi,

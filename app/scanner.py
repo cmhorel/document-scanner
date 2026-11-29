@@ -202,7 +202,6 @@ def scan_batch(
         if target_info is None:
             raise RuntimeError("Selected scanner is no longer connected.")
 
-        device = target_info.Connect()
         scanner_name = str(target_info.Properties("Name").Value)
 
         # Configure document handling on device root
@@ -211,18 +210,29 @@ def scan_batch(
         adf_mode = mode in ("adf_duplex", "adf_simplex", "adf_duplex_flatbed", "adf_simplex_flatbed")
         use_duplex = mode in ("adf_duplex", "adf_duplex_flatbed")
 
-        def _configure_source(target_mode: str) -> Any:
+        def _configure_source(dev: Any, target_mode: str) -> Any:
             if target_mode == "adf_duplex":
-                _set_prop(device.Properties, WIA_DPS_DOCUMENT_HANDLING_SELECT, FEEDER | DUPLEX)
-                _set_prop(device.Properties, WIA_DPS_PAGES, 1)
+                # Try FEEDER | DUPLEX first; many Epson WIA 1.0 drivers only accept FEEDER (1)
+                if not _set_prop(dev.Properties, WIA_DPS_DOCUMENT_HANDLING_SELECT, FEEDER | DUPLEX):
+                    print("[scan] Driver rejected FEEDER|DUPLEX (5); falling back to FEEDER simplex (1)", flush=True)
+                    if not _set_prop(dev.Properties, WIA_DPS_DOCUMENT_HANDLING_SELECT, FEEDER):
+                        raise RuntimeError("Scanner rejected ADF selection.")
+                _set_prop(dev.Properties, WIA_DPS_PAGES, 1)
             elif target_mode == "adf_simplex":
-                _set_prop(device.Properties, WIA_DPS_DOCUMENT_HANDLING_SELECT, FEEDER)
-                _set_prop(device.Properties, WIA_DPS_PAGES, 1)
+                if not _set_prop(dev.Properties, WIA_DPS_DOCUMENT_HANDLING_SELECT, FEEDER):
+                    raise RuntimeError("Scanner rejected ADF selection.")
+                _set_prop(dev.Properties, WIA_DPS_PAGES, 1)
             else:
-                _set_prop(device.Properties, WIA_DPS_DOCUMENT_HANDLING_SELECT, FLATBED)
-                _set_prop(device.Properties, WIA_DPS_PAGES, 1)
+                _set_prop(dev.Properties, WIA_DPS_DOCUMENT_HANDLING_SELECT, FLATBED)
+                _set_prop(dev.Properties, WIA_DPS_PAGES, 1)
 
-            it = _select_scan_item(device, target_mode)
+            # Safety verification: never enter an ADF loop if driver is still on FLATBED
+            if target_mode.startswith("adf"):
+                sel_prop = _get_prop(dev.Properties, WIA_DPS_DOCUMENT_HANDLING_SELECT)
+                if sel_prop is not None and not (int(sel_prop.Value) & FEEDER):
+                    raise RuntimeError(f"Scanner did not switch to ADF (select={sel_prop.Value}).")
+
+            it = _select_scan_item(dev, target_mode)
             actual = _choose_supported_dpi(it, int(dpi))
 
             if not _set_prop(it.Properties, WIA_IPA_DATATYPE, DATATYPE_COLOR if color else DATATYPE_GRAYSCALE):
@@ -251,13 +261,15 @@ def scan_batch(
 
         def _capture_from(target_mode: str, allow_empty: bool = False) -> None:
             nonlocal physical_idx, actual_dpi
-            it, actual_dpi = _configure_source(target_mode)
+            print(f"[scan] Connecting for {target_mode}...", flush=True)
+            dev = target_info.Connect()
+            it, actual_dpi = _configure_source(dev, target_mode)
             max_pages = 1 if target_mode == "flatbed" else 200
             scanned_here = 0
 
             while scanned_here < max_pages:
                 if scanned_here > 0 and target_mode.startswith("adf"):
-                    status_prop = _get_prop(device.Properties, WIA_DPS_DOCUMENT_HANDLING_STATUS)
+                    status_prop = _get_prop(dev.Properties, WIA_DPS_DOCUMENT_HANDLING_STATUS)
                     if status_prop is not None:
                         try:
                             if not (int(status_prop.Value) & FEEDER):
@@ -276,11 +288,13 @@ def scan_batch(
                         break
                     if excep_code == -2145320957 or hr == -2145320957:
                         if allow_empty:
+                            print(f"[scan] {target_mode}: feeder empty, continuing...", flush=True)
                             break
                         if not pages_saved:
                             batch_dir.rmdir()
                         raise RuntimeError("No paper detected in the Automatic Document Feeder (ADF).") from e
                     if allow_empty:
+                        print(f"[scan] {target_mode}: skipped ({e})", flush=True)
                         break
                     if not pages_saved:
                         batch_dir.rmdir()
@@ -296,22 +310,25 @@ def scan_batch(
 
                 blank, stats = is_blank_page(pil_img)
                 if drop_blanks and blank:
+                    print(f"[scan] Dropped blank page #{physical_idx} ({stats})", flush=True)
                     blanks_dropped.append({"physical_page": physical_idx, **stats})
                     continue
 
                 filename = f"p{physical_idx:03d}.jpg"
                 out_path = batch_dir / filename
                 pil_img.save(out_path, format="JPEG", quality=max(DEFAULT_JPEG_QUALITY, 82), optimize=True)
+                print(f"[scan] Saved {filename} from {target_mode} ({pil_img.width}x{pil_img.height})", flush=True)
 
                 if target_mode == "flatbed":
                     try:
                         from .image_ops import auto_straighten_and_crop
 
-                        auto_straighten_and_crop(out_path, force=False)
+                        res = auto_straighten_and_crop(out_path, force=False)
+                        print(f"[scan] Flatbed auto-crop: {res}", flush=True)
                         with Image.open(out_path) as fixed:
                             pil_img = fixed.copy()
-                    except Exception:
-                        pass
+                    except Exception as ex:
+                        print(f"[scan] Flatbed auto-crop error: {ex}", flush=True)
 
                 pages_saved.append(
                     {
@@ -324,6 +341,7 @@ def scan_batch(
                         "rotation": 0,
                     }
                 )
+            del it, dev
 
         if adf_mode:
             _capture_from("adf_duplex" if use_duplex else "adf_simplex", allow_empty=include_flatbed_after)
@@ -420,3 +438,52 @@ def import_files_to_batch(files: list[tuple[str, bytes]], label: str = "import")
     }
     (batch_dir / "batch_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     return meta
+
+
+def scan_batch_isolated(
+    device_id: str | None = None,
+    mode: str = "adf_duplex",
+    dpi: int = DEFAULT_DPI,
+    color: bool = True,
+    drop_blanks: bool = True,
+) -> dict[str, Any]:
+    """Run scan_batch in a clean subprocess so Epson WIA COM quirks can never crash the web server."""
+    import subprocess
+    import sys
+
+    payload = json.dumps(
+        {
+            "device_id": device_id,
+            "mode": mode,
+            "dpi": dpi,
+            "color": color,
+            "drop_blanks": drop_blanks,
+        }
+    )
+    proc = subprocess.run(
+        [sys.executable, "-m", "app.scanner", payload],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    # Extract our JSON result line marked with __SCAN_RESULT__
+    for line in reversed(proc.stdout.splitlines()):
+        if line.startswith("__SCAN_RESULT__"):
+            data = json.loads(line[len("__SCAN_RESULT__") :])
+            if "error" in data:
+                raise RuntimeError(data["error"])
+            return data["meta"]
+    err_detail = (proc.stderr or proc.stdout or f"Scanner process exited with code {proc.returncode}").strip()
+    raise RuntimeError(err_detail[-400:])
+
+
+if __name__ == "__main__":
+    import sys
+
+    try:
+        args = json.loads(sys.argv[1])
+        result_meta = scan_batch(**args)
+        print("__SCAN_RESULT__" + json.dumps({"meta": result_meta}), flush=True)
+    except Exception as exc:
+        print("__SCAN_RESULT__" + json.dumps({"error": str(exc)}), flush=True)
+        sys.exit(1)
